@@ -1,3 +1,4 @@
+
 import cv2
 import os
 import numpy as np
@@ -5,7 +6,14 @@ import onnxruntime as ort
 
 from pathlib import Path
 from collections import deque
+
+
+# --------------------------------------------------
+# PATH CONFIGURATION
+# --------------------------------------------------
+
 BASE_DIR = Path(__file__).resolve().parent
+
 MODEL_PATH = Path(
     os.environ.get(
         "ATTENDANCE_LIVENESS_MODEL",
@@ -14,6 +22,9 @@ MODEL_PATH = Path(
 )
 
 
+# --------------------------------------------------
+# LIVENESS SETTINGS
+# --------------------------------------------------
 
 CROP_SCALE = 2.7
 
@@ -24,12 +35,25 @@ VOTE_WINDOW = 5
 REQUIRED_VOTES = 4
 MIN_VOTE_FRAMES = 5
 
+# Existing class assumption:
+# Class 0 = Spoof
+# Class 1 = Real
+# Class 2 = Spoof
+#
+# Verify this mapping against your exact model.
+
+
+# --------------------------------------------------
+# LIVENESS DETECTOR
+# --------------------------------------------------
 
 class LivenessDetector:
 
     def __init__(self, model_path=MODEL_PATH):
 
-        if not Path(model_path).is_file():
+        model_path = Path(model_path)
+
+        if not model_path.is_file():
             raise FileNotFoundError(
                 f"Liveness model not found: {model_path}"
             )
@@ -52,12 +76,18 @@ class LivenessDetector:
                 f"Unexpected model input shape: {shape}"
             )
 
-        if shape[2] != 80 or shape[3] != 80:
+        if shape[1:] != [3, 80, 80]:
             raise ValueError(
-                f"Expected 80x80 model input, received {shape}"
+                f"Expected input [batch, 3, 80, 80], "
+                f"received {shape}"
             )
 
         print("MiniFASNetV2 loaded successfully!")
+
+    # --------------------------------------------------
+    # FACE CROPPING
+    # bbox format: (x1, y1, x2, y2)
+    # --------------------------------------------------
 
     def crop_face(self, frame, bbox):
 
@@ -104,105 +134,186 @@ class LivenessDetector:
         if cx2 <= cx1 or cy2 <= cy1:
             return None
 
-        face = frame[cy1:cy2 + 1, cx1:cx2 + 1]
+        face = frame[
+            cy1:cy2 + 1,
+            cx1:cx2 + 1
+        ]
 
         if face.size == 0:
             return None
 
-        return cv2.resize(face, (80, 80))
+        face = cv2.resize(
+            face,
+            (80, 80),
+            interpolation=cv2.INTER_LINEAR
+        )
+
+        return face
+
+    # --------------------------------------------------
+    # PREPROCESSING
+    # Retains your existing BGR, 0-255 preprocessing.
+    # Confirm this against the exact model export.
+    # --------------------------------------------------
 
     def preprocess(self, face):
 
         face = face.astype(np.float32)
 
-        face = np.transpose(face, (2, 0, 1))
+        face = np.transpose(
+            face,
+            (2, 0, 1)
+        )
 
-        face = np.expand_dims(face, axis=0)
+        face = np.expand_dims(
+            face,
+            axis=0
+        )
 
         return np.ascontiguousarray(face)
+
+    # --------------------------------------------------
+    # SOFTMAX
+    # --------------------------------------------------
 
     @staticmethod
     def softmax(logits):
 
+        logits = np.asarray(
+            logits,
+            dtype=np.float32
+        )
+
         shifted = logits - np.max(
-            logits, axis=1, keepdims=True
+            logits,
+            axis=1,
+            keepdims=True
         )
 
         exp_values = np.exp(shifted)
 
-        return exp_values / np.sum(
-            exp_values, axis=1, keepdims=True
+        probabilities = exp_values / np.sum(
+            exp_values,
+            axis=1,
+            keepdims=True
         )
+
+        return probabilities
+
+    # --------------------------------------------------
+    # PREDICTION
+    # --------------------------------------------------
 
     def predict(self, frame, bbox):
 
-        face = self.crop_face(frame, bbox)
+        face = self.crop_face(
+            frame,
+            bbox
+        )
 
         if face is None:
+
             return {
                 "status": "UNCERTAIN",
                 "confidence": 0.0,
                 "live_score": 0.0,
-                "spoof_score": 0.0
+                "spoof_score": 0.0,
+                "predicted_class": None,
+                "class_probabilities": None
             }
 
         tensor = self.preprocess(face)
 
         outputs = self.session.run(
             [self.output_name],
-            {self.input_name: tensor}
+            {
+                self.input_name: tensor
+            }
         )
 
         logits = outputs[0]
 
-        if logits.ndim != 2 or logits.shape[1] != 3:
+        if (
+            logits.ndim != 2
+            or logits.shape[1] != 3
+        ):
             raise ValueError(
-                f"Unexpected model output shape: {logits.shape}"
+                f"Unexpected model output shape: "
+                f"{logits.shape}"
+            )
+
+        if not np.all(np.isfinite(logits)):
+            raise ValueError(
+                "Model returned invalid output values"
             )
 
         probabilities = self.softmax(logits)[0]
 
-        predicted_class = int(np.argmax(probabilities))
+        predicted_class = int(
+            np.argmax(probabilities)
+        )
 
         confidence = float(
             probabilities[predicted_class]
         )
 
-        # Assumption: class 1 represents REAL.
-        live_score = float(probabilities[1])
+        # Existing assumption: class 1 = REAL
+
+        live_score = float(
+            probabilities[1]
+        )
 
         spoof_score = float(
-            max(probabilities[0], probabilities[2])
+            max(
+                probabilities[0],
+                probabilities[2]
+            )
         )
+
+        # Classification
 
         if (
             predicted_class == 1
             and confidence >= REAL_THRESHOLD
         ):
+
             status = "REAL"
 
         elif (
             predicted_class != 1
             and confidence >= SPOOF_THRESHOLD
         ):
+
             status = "SPOOF"
 
         else:
+
             status = "UNCERTAIN"
 
         return {
             "status": status,
             "confidence": confidence,
             "live_score": live_score,
-            "spoof_score": spoof_score
+            "spoof_score": spoof_score,
+            "predicted_class": predicted_class,
+            "class_probabilities": (
+                probabilities.tolist()
+            )
         }
 
+
+# --------------------------------------------------
+# MULTI-FRAME LIVENESS VOTING
+# Use a separate LivenessVote instance per tracked face.
+# --------------------------------------------------
 
 class LivenessVote:
 
     def __init__(self):
 
-        self.history = deque(maxlen=VOTE_WINDOW)
+        self.history = deque(
+            maxlen=VOTE_WINDOW
+        )
 
     def update(self, prediction):
 
@@ -221,18 +332,21 @@ class LivenessVote:
         ]
 
         if len(self.history) < MIN_VOTE_FRAMES:
+
             return "UNCERTAIN"
 
         if (
             len(real_votes) >= REQUIRED_VOTES
             and np.mean(real_votes) >= REAL_THRESHOLD
         ):
+
             return "REAL"
 
         if (
             len(spoof_votes) >= REQUIRED_VOTES
             and np.mean(spoof_votes) >= SPOOF_THRESHOLD
         ):
+
             return "SPOOF"
 
         return "UNCERTAIN"

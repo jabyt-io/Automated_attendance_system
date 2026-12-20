@@ -1,12 +1,19 @@
+
 # React / Node
 node_modules/
 frontend/node_modules/
 frontend/dist/
 
 # Python
-backend/venv/
 __pycache__/
+*.py[cod]
 *.pyc
+
+# Python virtual environments
+venv/
+.venv/
+backend/venv/
+attendance_venv311/
 
 # Environment variables
 .env
@@ -15,9 +22,18 @@ __pycache__/
 # IDE
 .vscode/
 
-# Salesforce/tool config
+# Salesforce / tool config
 .sf/
 
-# OS
+# Operating system
 .DS_Store
 Thumbs.db
+
+# Face recognition private data
+face_recognition/dataset/
+face_recognition/encodings.pkl
+face_recognition/attendance*.csv
+face_recognition/*.zip
+
+# Liveness detection model
+*.onnx
